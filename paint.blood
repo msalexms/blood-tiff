@@ -1,0 +1,371 @@
+/// From strips and tiles to points: each block is decompressed, its samples are taken to 8 bits, and
+/// then the colours are found.
+namespace tiff
+
+/// The samples of the picture that are used: the inks and, if there is one, the alpha.
+struct Canvas {
+    kept: u64
+    small: Vec<u8>
+    /// Used instead when they are fractions, until their range is known.
+    real: Vec<f32>
+    /// The colours are already red, green and blue: a JPEG gives them so.
+    is_rgb: bool
+}
+
+fn paint(f: File, d: Dir, p: Plan) -> Picture fails { Error } {
+    let kept = p.inks + if p.alpha.is_none() { 0 } else { 1 }
+    let all = p.w * p.h * kept
+    let is_real = p.numbers == .Real
+    let c = Canvas {
+        kept, is_rgb: false
+        small: if is_real { Vec.new() } else { Vec.filled(all, 0u8) }
+        real: if is_real { Vec.filled(all, 0.0f32) } else { Vec.new() }
+    }
+    let across = p.blocks_across()
+    let each = across * p.blocks_down()
+    if p.compression == 6 && whole_jpeg(f, d, p, mut c)? { return finish(f, d, p, mut c) }
+    if p.offsets.is_empty() { fail .Malformed }
+    let planes: u64 = if p.apart { p.samples } else { 1 }
+    for plane in 0..planes {
+        let .Some(to) = if p.apart { slot(p, plane) } else { Option.Some(0u64) } else { continue }
+        for i in 0..each {
+            let n = plane * each + i
+            if n >= p.offsets.len() { break }
+            let from = p.offsets[n]
+            // A block that was never written has no place.
+            if from == 0 || from >= f.data.len { continue }
+            let len = std.num.min(f.data.len - from, if n < p.counts.len() { p.counts[n] } else { f.data.len })
+            if len == 0 { continue }
+            let data = f.data[from..from + len]
+            let x = i % across * p.block_w
+            let y = i / across * p.block_h
+            if p.compression == 6 || p.compression == 7 { jpeg_block(f, d, p, data, x, y, to, mut c)? } else { block(f, d, p, data, x, y, to, mut c)? }
+        }
+    }
+    finish(f, d, p, mut c)
+}
+
+/// Where a sample of the file is kept, if it is.
+fn slot(p: Plan, sample: u64) -> Option<u64> {
+    if sample < p.inks { return .Some(sample) }
+    if p.alpha is .Some(a) { if a == sample { return .Some(p.inks) } }
+    .None
+}
+
+fn turned(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len)
+    for one in data {
+        let b = one
+        b = (b & 0x55) << 1 | (b >> 1 & 0x55)
+        b = (b & 0x33) << 2 | (b >> 2 & 0x33)
+        out.push((b & 0x0f) << 4 | b >> 4)
+    }
+    out
+}
+
+/// Decompresses a block and keeps its samples.
+fn block(f: File, d: Dir, p: Plan, data: [u8], x: u64, y: u64, to: u64, mut c: Canvas) fails { Error } {
+    // The last strip has only the lines that are left; a tile is always whole.
+    let lines = if p.tiled { p.block_h } else { std.num.min(p.block_h, p.h - y) }
+    let line = p.line_len()
+    let room = line * if p.grouped() { (lines + p.down - 1) / p.down } else { lines }
+    let other = if p.reversed { turned(data) } else { Vec.new() }
+    let source = if p.reversed { other.view_of() } else { data }
+    if p.compression == 1 {
+        keep(f, p, source, x, y, to, lines, mut c)
+        return ()
+    }
+    let options = d.one(f, T4_OPTIONS, 0)
+    let raw = match p.compression {
+        2 => fax(source, .Huffman, p.block_w, lines)
+        3 => fax(source, .Group3 { mixed: (options & 1) == 1 }, p.block_w, lines)
+        4 => fax(source, .Group4, p.block_w, lines)
+        5 => lzw(source, room)
+        32773 => packbits(source, room)
+        50000 => std.compress.zstd.decompress(source, room) catch { _ => fail .Malformed }
+        _ => deflate(source, room)
+    }
+    let predicted = p.compression == 5 || p.compression == 8 || p.compression == 32946 || p.compression == 50000
+    if predicted && p.predictor > 1 && !p.grouped() { undo(f, p, line, mut raw)? }
+    keep(f, p, raw.view_of(), x, y, to, lines, mut c)
+}
+
+/// Each sample was written as what it differs from the one before it (Section 14). Predictor 3 does
+/// it with the bytes of fractions, after putting together the first byte of all, then the second...
+fn undo(f: File, p: Plan, line: u64, mut raw: Vec<u8>) fails { Error } {
+    let step = if p.apart { 1 } else { p.samples }
+    let size = p.bits / 8
+    if p.bits % 8 != 0 || p.predictor > 3 || (p.predictor == 3 && p.numbers != .Real) { fail .Unsupported { what: "predictor ${p.predictor} of ${p.bits} bits" } }
+    let row: u64 = 0
+    while row + line <= raw.len() {
+        if p.predictor == 3 {
+            for i in row + step..row + line { raw[i] = raw[i].wrapping_add(raw[i - step]) }
+            let copy: Vec<u8> = Vec.with_capacity(line)
+            for i in row..row + line { copy.push(raw[i]) }
+            let n = line / size
+            for i in 0..n {
+                for k in 0..size { raw[row + i * size + if f.big_endian { k } else { size - 1 - k }] = copy[k * n + i] }
+            }
+        } else if size == 1 {
+            for i in row + step..row + line { raw[i] = raw[i].wrapping_add(raw[i - step]) }
+        } else {
+            for i in step..line / size {
+                // From the byte that counts least, with what is carried to the next.
+                let carry: u64 = 0
+                for k in 0..size {
+                    let at = row + i * size + if f.big_endian { size - 1 - k } else { k }
+                    let sum = raw[at].to_u64() + raw[at - step * size].to_u64() + carry
+                    raw[at] = (sum & 255).to_u8()
+                    carry = sum >> 8
+                }
+            }
+        }
+        row += line
+    }
+}
+
+/// Puts the samples of a block in their places.
+fn keep(f: File, p: Plan, raw: [u8], x: u64, y: u64, to: u64, lines: u64, mut c: Canvas) {
+    let wide = std.num.min(p.block_w, p.w - x)
+    let high = std.num.min(lines, p.h - y)
+    let line = p.line_len()
+    if p.grouped() {
+        let group = p.across * p.down + 2
+        for j in 0..high {
+            for i in 0..wide {
+                let at = j / p.down * line + i / p.across * group
+                if at + group > raw.len { return () }
+                let o = ((y + j) * p.w + x + i) * c.kept
+                c.small[o] = raw[at + j % p.down * p.across + i % p.across]
+                c.small[o + 1] = raw[at + group - 2]
+                c.small[o + 2] = raw[at + group - 1]
+            }
+        }
+        return ()
+    }
+    let step = if p.apart { 1 } else { p.samples }
+    let ways: Vec<(u64, u64)> = []
+    if p.apart { ways.push((0, to)) } else {
+        for s in 0..p.samples { if slot(p, s) is .Some(o) { ways.push((s, o)) } }
+    }
+    let plain = p.bits == 8 && p.numbers == .Whole
+    let high_bytes = p.colors == .Lab || p.colors == .IccLab
+    let index = p.colors == .Palette
+    for j in 0..high {
+        let row = j * line
+        if row >= raw.len { return () }
+        for i in 0..wide {
+            let o = ((y + j) * p.w + x + i) * c.kept
+            for way in ways {
+                let n = i * step + way.0
+                if plain {
+                    if row + n < raw.len { c.small[o + way.1] = raw[row + n] }
+                    continue
+                }
+                let v = sample(raw, f.big_endian, p.bits, row, n)
+                if p.numbers == .Real {
+                    c.real[o + way.1] = real_of(v, p.bits)
+                } else if index && way.1 == 0 {
+                    c.small[o] = v.to_u8()
+                } else if high_bytes && way.1 < 3 && p.bits >= 8 {
+                    c.small[o + way.1] = (v >> (p.bits - 8)).to_u8()
+                } else {
+                    let top: u64 = (1 << p.bits) - 1
+                    // A signed one goes from the darkest to the lightest too.
+                    let n = if p.numbers == .Signed { v ^ (1 << (p.bits - 1)) } else { v }
+                    c.small[o + way.1] = ((n * 255 + top / 2) / top).to_u8()
+                }
+            }
+        }
+    }
+}
+
+/// Sample `n` of the line that starts at byte `row`; 0 past the end.
+fn sample(raw: [u8], big_endian: bool, bits: u64, row: u64, n: u64) -> u64 {
+    if bits % 8 == 0 {
+        let size = bits / 8
+        let at = row + n * size
+        if at + size > raw.len { return 0 }
+        let out: u64 = 0
+        for k in 0..size { out = out << 8 | raw[if big_endian { at + k } else { at + size - 1 - k }].to_u64() }
+        return out
+    }
+    let first = n * bits
+    let at = row + first / 8
+    let out: u64 = 0
+    for k in at..at + 3 { out = out << 8 | if k < raw.len { raw[k].to_u64() } else { 0 } }
+    out >> (24 - first % 8 - bits) & ((1 << bits) - 1)
+}
+
+fn real_of(v: u64, bits: u64) -> f32 {
+    let out = match bits {
+        16 => std.f16.from_bits(v.to_u16()).to_f32()
+        32 => std.f32.from_bits(v.to_u32())
+        _ => std.f64.from_bits(v).to_f32()
+    }
+    // What is not a number is black.
+    if out == out { out } else { 0.0 }
+}
+
+/// The whole picture in a JPEG apart, as many of the old ones have (Section 22).
+fn whole_jpeg(f: File, d: Dir, p: Plan, mut c: Canvas) -> bool fails { Error } {
+    let from = d.one(f, OLD_JPEG, 0)
+    if from != 0 && from + 2 < f.data.len && f.data[from] == 0xff && f.data[from + 1] == 0xd8 {
+        let len = d.one(f, OLD_JPEG_LENGTH, 0)
+        let end = if len == 0 || len > f.data.len - from { f.data.len } else { from + len }
+        place_jpeg(p, f.data[from..end], 0, 0, 0, mut c)?
+        return true
+    }
+    if p.offsets.is_empty() { fail .Malformed }
+    let at = p.offsets[0]
+    if at + 1 >= f.data.len || f.data[at] != 0xff || f.data[at + 1] != 0xd8 { fail .Unsupported { what: "the first kind of JPEG in pieces" } }
+    false
+}
+
+/// A block that is a JPEG, whose tables may be apart (TIFF Technical Note 2).
+fn jpeg_block(f: File, d: Dir, p: Plan, data: [u8], x: u64, y: u64, to: u64, mut c: Canvas) fails { Error } {
+    if data.len < 4 || data[0] != 0xff || data[1] != 0xd8 { fail .Malformed }
+    let whole: Vec<u8> = Vec.with_capacity(data.len + 1024)
+    whole.push_bytes(data[0..2])
+    let straight = p.colors != .YCbCr && p.inks == 3 && !p.apart
+    // A decoder thinks that three samples are YCbCr: this says that they are not.
+    if straight { whole.push_bytes(b"\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x00") }
+    if d.bytes(f, JPEG_TABLES) is .Some(tables) {
+        if tables.len > 4 { whole.push_bytes(tables[2..tables.len - 2]) }
+    }
+    let i: u64 = 2
+    if straight {
+        // And JFIF says that they are, so it goes.
+        while i + 4 <= data.len && data[i] == 0xff && data[i + 1] == 0xe0 { i += 2 + data[i + 2].to_u64() * 256 + data[i + 3].to_u64() }
+    }
+    if i >= data.len { fail .Malformed }
+    whole.push_bytes(data[i..data.len])
+    place_jpeg(p, whole.view_of(), x, y, to, mut c)?
+}
+
+fn place_jpeg(p: Plan, data: [u8], x: u64, y: u64, to: u64, mut c: Canvas) fails { Error } {
+    if p.bits != 8 || p.numbers != .Whole { fail .Unsupported { what: "JPEG of ${p.bits} bits" } }
+    if !p.apart && p.samples != 1 && p.samples != 3 { fail .Unsupported { what: "JPEG of ${p.samples} samples" } }
+    let got = image.decode(data, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) catch {
+        image.Error.Unsupported => fail .Unsupported { what: "this JPEG" }
+        _ => fail .Malformed
+    }
+    let w = got.w.to_u64()
+    let n: u64 = if p.apart { 1 } else { p.inks }
+    for j in 0..std.num.min(got.h.to_u64(), p.h - y) {
+        for i in 0..std.num.min(w, p.w - x) {
+            let o = ((y + j) * p.w + x + i) * c.kept + to
+            for k in 0..n { c.small[o + k] = got.pixels[(j * w + i) * 4 + k] }
+        }
+    }
+    if n == 3 && (p.colors == .YCbCr || p.colors == .Rgb) { c.is_rgb = true }
+}
+
+/// Fractions from 0 to 1 are what they say; others go from the least to the most that there is.
+fn settle(p: Plan, mut c: Canvas) {
+    if p.numbers != .Real { return () }
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    let began = false
+    for i in 0..c.real.len() {
+        if i % c.kept >= p.inks { continue }
+        let v = c.real[i]
+        if v > 3.0e38 || v < -3.0e38 { continue }
+        if !began || v < low { low = v }
+        if !began || v > high { high = v }
+        began = true
+    }
+    if low >= 0.0 && high <= 1.0 {
+        low = 0.0
+        high = 1.0
+    }
+    let range = if high > low { high - low } else { 1.0 }
+    c.small = Vec.with_capacity(c.real.len())
+    for i in 0..c.real.len() {
+        let v = if i % c.kept < p.inks { (c.real[i] - low) / range } else { c.real[i] }
+        c.small.push(eight(v.to_f64() * 255.0))
+    }
+}
+
+fn eight(v: f64) -> u8 { if v <= 0.0 { 0 } else if v >= 255.0 { 255 } else { (v + 0.5).to_u8() } }
+
+fn finish(f: File, d: Dir, p: Plan, mut c: Canvas) -> Picture {
+    settle(p, mut c)
+    let out: Vec<u8> = Vec.with_capacity(p.w * p.h * 4)
+    let map = d.all(f, COLOR_MAP)
+    let third = map.len() / 3
+    // Some writers gave the palette in 8 bits.
+    let palette_step: u64 = 1
+    if p.colors == .Palette {
+        palette_step = 256
+        for one in map { if one > 255 { palette_step = 1 } }
+    }
+    let luma = d.fractions(f, LUMA)
+    if luma.len() != 3 || luma[1] == 0.0 { luma = [0.299, 0.587, 0.114] }
+    let range = d.fractions(f, BLACK_WHITE)
+    if range.len() != 6 || range[1] == range[0] || range[3] == range[2] || range[5] == range[4] { range = [0.0, 255.0, 128.0, 255.0, 128.0, 255.0] }
+    for i in 0..p.w * p.h {
+        let at = i * c.kept
+        let a = c.small[at]
+        let b = if p.inks > 1 { c.small[at + 1] } else { a }
+        let e = if p.inks > 2 { c.small[at + 2] } else { a }
+        let (red, green, blue) = match p.colors {
+            .WhiteIsZero => (255 - a, 255 - a, 255 - a)
+            .BlackIsZero | .Rgb => (a, b, e)
+            .Palette => {
+                let n = a.to_u64()
+                if n < third { (deep(map[n] * palette_step), deep(map[third + n] * palette_step), deep(map[third * 2 + n] * palette_step)) } else { (0u8, 0u8, 0u8) }
+            }
+            .Cmyk => {
+                let left = 255 - c.small[at + 3].to_u64()
+                (ink(a, left), ink(b, left), ink(e, left))
+            }
+            .YCbCr => if c.is_rgb { (a, b, e) } else { from_ycc(a, b, e, luma, range) }
+            .Lab => from_lab(a, signed(b), signed(e))
+            .IccLab => from_lab(a, b.to_f64() - 128.0, e.to_f64() - 128.0)
+        }
+        let alpha: u8 = if c.kept > p.inks { c.small[at + p.inks] } else { 255 }
+        if p.multiplied && alpha > 0 && alpha < 255 {
+            out.push(divided(red, alpha))
+            out.push(divided(green, alpha))
+            out.push(divided(blue, alpha))
+        } else {
+            out.push(red)
+            out.push(green)
+            out.push(blue)
+        }
+        out.push(alpha)
+    }
+    Picture { w: p.w, h: p.h, pixels: move out }
+}
+
+fn divided(v: u8, alpha: u8) -> u8 { std.num.min(255u64, (v.to_u64() * 255 + alpha.to_u64() / 2) / alpha.to_u64()).to_u8() }
+
+fn deep(v: u64) -> u8 { ((v * 255 + 32767) / 65535).to_u8() }
+
+fn ink(v: u8, left: u64) -> u8 { (((255 - v.to_u64()) * left + 127) / 255).to_u8() }
+
+fn signed(v: u8) -> f64 { if v > 127 { v.to_f64() - 256.0 } else { v.to_f64() } }
+
+/// Section 21, with the black and the white that the file says (Section 20).
+fn from_ycc(y: u8, cb: u8, cr: u8, luma: Vec<f64>, range: Vec<f64>) -> (u8, u8, u8) {
+    let light = (y.to_f64() - range[0]) * 255.0 / (range[1] - range[0])
+    let b = (cb.to_f64() - range[2]) * 127.0 / (range[3] - range[2])
+    let r = (cr.to_f64() - range[4]) * 127.0 / (range[5] - range[4])
+    let red = r * (2.0 - 2.0 * luma[0]) + light
+    let blue = b * (2.0 - 2.0 * luma[2]) + light
+    (eight(red), eight((light - luma[2] * blue - luma[0] * red) / luma[1]), eight(blue))
+}
+
+/// Section 23: the lightness and two axes of colour, seen under D50, to sRGB, that is under D65.
+fn from_lab(l: u8, a: f64, b: f64) -> (u8, u8, u8) {
+    let fy = (l.to_f64() * 100.0 / 255.0 + 16.0) / 116.0
+    let x = 0.9642 * far(fy + a / 500.0)
+    let y = far(fy)
+    let z = 0.8249 * far(fy - b / 200.0)
+    (curve(3.1338561 * x - 1.6168667 * y - 0.4906146 * z), curve(-0.9787684 * x + 1.9161415 * y + 0.033454 * z), curve(0.0719453 * x - 0.2289914 * y + 1.4052427 * z))
+}
+
+fn far(t: f64) -> f64 { if t > 6.0 / 29.0 { t * t * t } else { (t - 4.0 / 29.0) * 3.0 * 36.0 / 841.0 } }
+
+fn curve(v: f64) -> u8 { eight(255.0 * if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }) }

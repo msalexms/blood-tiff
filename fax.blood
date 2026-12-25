@@ -1,0 +1,265 @@
+/// The encodings of fax machines, for pictures of one bit: Modified Huffman (Section 10), and
+/// ITU-T T.4 and T.6, called Group 3 and Group 4 (Section 11). The result has a 1 for black.
+namespace tiff
+
+/// The codes of the lengths 0 to 63, and of 64 to 2560 by 64. Each has a 1 before it, so that its
+/// zeros count.
+const WHITE: [u16; 104] = [
+    0b100110101, 0b1000111, 0b10111, 0b11000, 0b11011, 0b11100, 0b11110, 0b11111,
+    0b110011, 0b110100, 0b100111, 0b101000, 0b1001000, 0b1000011, 0b1110100, 0b1110101,
+    0b1101010, 0b1101011, 0b10100111, 0b10001100, 0b10001000, 0b10010111, 0b10000011, 0b10000100,
+    0b10101000, 0b10101011, 0b10010011, 0b10100100, 0b10011000, 0b100000010, 0b100000011, 0b100011010,
+    0b100011011, 0b100010010, 0b100010011, 0b100010100, 0b100010101, 0b100010110, 0b100010111, 0b100101000,
+    0b100101001, 0b100101010, 0b100101011, 0b100101100, 0b100101101, 0b100000100, 0b100000101, 0b100001010,
+    0b100001011, 0b101010010, 0b101010011, 0b101010100, 0b101010101, 0b100100100, 0b100100101, 0b101011000,
+    0b101011001, 0b101011010, 0b101011011, 0b101001010, 0b101001011, 0b100110010, 0b100110011, 0b100110100,
+    0b111011, 0b110010, 0b1010111, 0b10110111, 0b100110110, 0b100110111, 0b101100100, 0b101100101,
+    0b101101000, 0b101100111, 0b1011001100, 0b1011001101, 0b1011010010, 0b1011010011, 0b1011010100, 0b1011010101,
+    0b1011010110, 0b1011010111, 0b1011011000, 0b1011011001, 0b1011011010, 0b1011011011, 0b1010011000, 0b1010011001,
+    0b1010011010, 0b1011000, 0b1010011011, 0b100000001000, 0b100000001100, 0b100000001101, 0b1000000010010, 0b1000000010011,
+    0b1000000010100, 0b1000000010101, 0b1000000010110, 0b1000000010111, 0b1000000011100, 0b1000000011101, 0b1000000011110, 0b1000000011111,
+]
+const BLACK: [u16; 104] = [
+    0b10000110111, 0b1010, 0b111, 0b110, 0b1011, 0b10011, 0b10010, 0b100011,
+    0b1000101, 0b1000100, 0b10000100, 0b10000101, 0b10000111, 0b100000100, 0b100000111, 0b1000011000,
+    0b10000010111, 0b10000011000, 0b10000001000, 0b100001100111, 0b100001101000, 0b100001101100, 0b100000110111, 0b100000101000,
+    0b100000010111, 0b100000011000, 0b1000011001010, 0b1000011001011, 0b1000011001100, 0b1000011001101, 0b1000001101000, 0b1000001101001,
+    0b1000001101010, 0b1000001101011, 0b1000011010010, 0b1000011010011, 0b1000011010100, 0b1000011010101, 0b1000011010110, 0b1000011010111,
+    0b1000001101100, 0b1000001101101, 0b1000011011010, 0b1000011011011, 0b1000001010100, 0b1000001010101, 0b1000001010110, 0b1000001010111,
+    0b1000001100100, 0b1000001100101, 0b1000001010010, 0b1000001010011, 0b1000000100100, 0b1000000110111, 0b1000000111000, 0b1000000100111,
+    0b1000000101000, 0b1000001011000, 0b1000001011001, 0b1000000101011, 0b1000000101100, 0b1000001011010, 0b1000001100110, 0b1000001100111,
+    0b10000001111, 0b1000011001000, 0b1000011001001, 0b1000001011011, 0b1000000110011, 0b1000000110100, 0b1000000110101, 0b10000001101100,
+    0b10000001101101, 0b10000001001010, 0b10000001001011, 0b10000001001100, 0b10000001001101, 0b10000001110010, 0b10000001110011, 0b10000001110100,
+    0b10000001110101, 0b10000001110110, 0b10000001110111, 0b10000001010010, 0b10000001010011, 0b10000001010100, 0b10000001010101, 0b10000001011010,
+    0b10000001011011, 0b10000001100100, 0b10000001100101, 0b100000001000, 0b100000001100, 0b100000001101, 0b1000000010010, 0b1000000010011,
+    0b1000000010100, 0b1000000010101, 0b1000000010110, 0b1000000010111, 0b1000000011100, 0b1000000011101, 0b1000000011110, 0b1000000011111,
+]
+
+const WHITE_LONGEST: u64 = 12
+const LONGEST: u64 = 13
+
+/// What each 13 bits start with: the length times 16, plus the bits of its code. 0 for none.
+fn table(codes: [u16]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(8192, 0u32)
+    for i in 0..codes.len {
+        let run = if i < 64 { i } else { (i - 63) * 64 }
+        let code = codes[i].to_u64()
+        let len: u64 = 0
+        while code >> (len + 1) > 0 { len += 1 }
+        let from = (code - (1 << len)) << (LONGEST - len)
+        for k in from..from + (1 << (LONGEST - len)) { out[k] = (run * 16 + len).to_u32() }
+    }
+    out
+}
+
+struct Fax {
+    data: [u8]
+    /// The next bit.
+    at: u64
+    white: Vec<u32>
+    black: Vec<u32>
+}
+
+/// The next `n` bits, up to 24, without taking them. After the end there are zeros.
+fn Fax.see(f: Fax, n: u64) -> u64 {
+    let i = f.at / 8
+    let out: u64 = 0
+    for k in i..i + 4 { out = out << 8 | if k < f.data.len { f.data[k].to_u64() } else { 0 } }
+    out >> (32 - f.at % 8 - n) & ((1 << n) - 1)
+}
+
+fn Fax.is_over(f: Fax) -> bool { f.at >= f.data.len * 8 }
+
+/// How many of the next points are of a colour.
+fn Fax.run(mut f: Fax, black: bool) -> Option<u64> {
+    let out: u64 = 0
+    while true {
+        let one = if black { f.black[f.see(LONGEST)] } else { f.white[f.see(LONGEST)] }.to_u64()
+        if one == 0 || f.is_over() { return .None }
+        f.at += one % 16
+        out += one / 16
+        // The one that ends it is shorter than 64.
+        if one / 16 < 64 { return .Some(out) }
+    }
+    .None
+}
+
+/// Goes after the mark of the end of a line, if it is the next thing: eleven zeros, or more, and a 1.
+fn Fax.skip_end(mut f: Fax) -> bool {
+    if f.see(11) != 0 { return false }
+    let at = f.at
+    while !f.is_over() && f.see(1) == 0 { f.at += 1 }
+    if f.is_over() {
+        f.at = at
+        return false
+    }
+    f.at += 1
+    true
+}
+
+/// Looks for that mark, after something that is not understood.
+fn Fax.find_end(mut f: Fax) -> bool {
+    while !f.is_over() {
+        if f.see(11) == 0 { return f.skip_end() }
+        f.at += 1
+    }
+    false
+}
+
+/// The places where the colour changes in a line, the first one to black. False when it is damaged.
+fn Fax.line(mut f: Fax, w: u64, mut out: Vec<u64>) -> bool {
+    let x: u64 = 0
+    let black = false
+    while x < w {
+        let .Some(n) = f.run(black) else { return false }
+        x = std.num.min(w, x + n)
+        out.push(x)
+        black = !black
+    }
+    true
+}
+
+/// A line told by how it differs from the one above.
+fn Fax.line_by(mut f: Fax, w: u64, above: Vec<u64>, mut out: Vec<u64>) -> bool {
+    let x: u64 = 0
+    let started = false
+    let black = false
+    while x < w {
+        // The first change above that is after this place and to the other colour, and the one after it.
+        let k: u64 = if black { 1 } else { 0 }
+        while k < above.len() && (above[k] < x || (above[k] == x && started)) { k += 2 }
+        let b1 = if k < above.len() { above[k] } else { w }
+        let b2 = if k + 1 < above.len() { above[k + 1] } else { w }
+        let code = f.see(7)
+        let to: u64 = 0
+        if code >> 6 == 1 {
+            f.at += 1
+            to = b1
+        } else if code >> 4 == 1 {
+            // Two lengths told as in the other way.
+            f.at += 3
+            let .Some(a) = f.run(black) else { return false }
+            let .Some(b) = f.run(!black) else { return false }
+            out.push(std.num.min(w, x + a))
+            out.push(std.num.min(w, x + a + b))
+            x = std.num.min(w, x + a + b)
+            started = true
+            continue
+        } else if code >> 3 == 1 {
+            f.at += 4
+            x = b2
+            started = true
+            continue
+        } else if code >> 4 == 3 || code >> 4 == 2 {
+            f.at += 3
+            to = if code >> 4 == 3 { b1 + 1 } else { b1.saturating_sub(1) }
+        } else if code >> 1 == 3 || code >> 1 == 2 {
+            f.at += 6
+            to = if code >> 1 == 3 { b1 + 2 } else { b1.saturating_sub(2) }
+        } else if code == 3 || code == 2 {
+            f.at += 7
+            to = if code == 3 { b1 + 3 } else { b1.saturating_sub(3) }
+        } else if f.see(10) == 15 {
+            f.at += 10
+            if !f.plain(w, mut x, mut black, mut out) { return false }
+            started = true
+            continue
+        } else { return false }
+        if to < x || f.is_over() && f.at > f.data.len * 8 { return false }
+        x = std.num.min(w, to)
+        out.push(x)
+        black = !black
+        started = true
+    }
+    true
+}
+
+/// The uncompressed mode: the points as they are, with a 1 put in after five zeros.
+fn Fax.plain(mut f: Fax, w: u64, mut x: u64, mut black: bool, mut out: Vec<u64>) -> bool {
+    while !f.is_over() {
+        let zeros: u64 = 0
+        while f.see(1) == 0 {
+            if f.is_over() { return false }
+            f.at += 1
+            zeros += 1
+        }
+        f.at += 1
+        // Six zeros or more end it: those over six are points, and the next bit is the colour that follows.
+        let whites = if zeros > 5 { zeros - 6 } else { zeros }
+        if whites > 0 {
+            if black { out.push(std.num.min(w, x)) }
+            black = false
+            x += whites
+        }
+        if zeros > 5 {
+            let next = f.see(1) == 1
+            f.at += 1
+            if next != black { out.push(std.num.min(w, x)) }
+            black = next
+            return true
+        }
+        if zeros < 5 {
+            if !black { out.push(std.num.min(w, x)) }
+            black = true
+            x += 1
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+enum FaxKind { Huffman, Group3 { mixed: bool }, Group4 }
+
+/// `h` lines of `w` points, each from a new byte. What is damaged or missing is white.
+fn fax(data: [u8], kind: FaxKind, w: u64, h: u64) -> Vec<u8> {
+    let row = (w + 7) / 8
+    let out: Vec<u8> = Vec.filled(row * h, 0u8)
+    let f = Fax { data, at: 0, white: table(WHITE[0..104]), black: table(BLACK[0..104]) }
+    let above: Vec<u64> = []
+    for y in 0..h {
+        if f.is_over() { break }
+        let line: Vec<u64> = []
+        let good = match kind {
+            .Huffman => {
+                f.at = (f.at + 7) / 8 * 8
+                f.line(w, mut line)
+            }
+            .Group4 => f.line_by(w, above, mut line)
+            .Group3 { mixed } => {
+                let marked = f.skip_end()
+                let by = mixed && marked && f.see(1) == 0
+                if mixed && marked { f.at += 1 }
+                // Two marks together are the end of the page.
+                if marked && f.see(12) == 1 { break }
+                if by { f.line_by(w, above, mut line) } else { f.line(w, mut line) }
+            }
+        }
+        if !good && kind == .Group4 { break }
+        let k: u64 = 0
+        while k < line.len() {
+            let end = if k + 1 < line.len() { line[k + 1] } else { w }
+            blacken(mut out, y * row, line[k], end)
+            k += 2
+        }
+        if !good && kind is .Group3 { .. } {
+            if !f.find_end() { break }
+            // Back to before the mark, that the next line expects.
+            f.at -= 12
+        }
+        above = move line
+    }
+    out
+}
+
+fn blacken(mut out: Vec<u8>, row: u64, from: u64, to: u64) {
+    let x = from
+    while x < to {
+        if x % 8 == 0 && to - x >= 8 {
+            out[row + x / 8] = 255
+            x += 8
+        } else {
+            out[row + x / 8] = out[row + x / 8] | (128 >> (x % 8)).to_u8()
+            x += 1
+        }
+    }
+}

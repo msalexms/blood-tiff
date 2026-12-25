@@ -1,0 +1,80 @@
+/// Reads TIFF pictures (TIFF 6.0 and BigTIFF) and gives them as RGBA, 8 bits each.
+namespace tiff
+
+@derive(Eq, Show)
+pub enum Error {
+    /// It is not a TIFF, or it is damaged.
+    Malformed
+    /// It is a TIFF of a kind that is not read here; `what` says which.
+    Unsupported { what: str }
+    /// It has more pixels than `Options.max_pixels`.
+    TooLarge { w: u64, h: u64 }
+}
+
+@derive(Copy)
+pub struct Options {
+    /// Which picture of the file, from 0.
+    pub page: u64 = 0
+    pub max_pixels: u64 = 64000000
+}
+
+/// `pixels` has four bytes for each point, by rows: red, green, blue and alpha. The colours are not
+/// multiplied by the alpha. The picture is already turned as its `Orientation` says.
+pub struct Picture {
+    pub w: u64
+    pub h: u64
+    pub pixels: Vec<u8>
+}
+
+/// Whether `bytes` start as a TIFF does.
+pub fn is_tiff(bytes: [u8]) -> bool {
+    if bytes.len < 8 { return false }
+    let little = bytes[0] == 'I' && bytes[1] == 'I' && (bytes[2] == 42 || bytes[2] == 43) && bytes[3] == 0
+    let big = bytes[0] == 'M' && bytes[1] == 'M' && bytes[2] == 0 && (bytes[3] == 42 || bytes[3] == 43)
+    little || big
+}
+
+/// How many pictures the file has.
+pub fn count(bytes: [u8]) -> u64 fails { Error } { pages_of(open(bytes)?)?.len() }
+
+/// The size of a picture, as it will be given, without decoding it.
+pub fn size(bytes: [u8], page: u64) -> (u64, u64) fails { Error } {
+    let f = open(bytes)?
+    let d = page_of(f, page)?
+    let w = d.one(f, WIDTH, 0)
+    let h = d.one(f, LENGTH, 0)
+    if d.one(f, ORIENTATION, 1) >= 5 { (h, w) } else { (w, h) }
+}
+
+pub fn decode(bytes: [u8], options: Options) -> Picture fails { Error } {
+    let f = open(bytes)?
+    let d = page_of(f, options.page)?
+    let p = plan(f, d)?
+    if p.w > options.max_pixels / p.h { fail .TooLarge { w: p.w, h: p.h } }
+    turn(paint(f, d, p)?, d.one(f, ORIENTATION, 1))
+}
+
+/// The pixels as they are stored, turned to be seen (Section 8, Orientation).
+fn turn(move p: Picture, how: u64) -> Picture {
+    if how < 2 || how > 8 { return p }
+    let across = how >= 5
+    let w = if across { p.h } else { p.w }
+    let h = if across { p.w } else { p.h }
+    let out: Vec<u8> = Vec.with_capacity(p.pixels.len())
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = match how {
+                2 => (p.w - 1 - x, y),
+                3 => (p.w - 1 - x, p.h - 1 - y),
+                4 => (x, p.h - 1 - y),
+                5 => (y, x),
+                6 => (y, p.h - 1 - x),
+                7 => (p.w - 1 - y, p.h - 1 - x),
+                _ => (p.w - 1 - y, x),
+            }
+            let at = (sy * p.w + sx) * 4
+            for k in 0..4 { out.push(p.pixels[at + k]) }
+        }
+    }
+    Picture { w, h, pixels: move out }
+}

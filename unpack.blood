@@ -1,0 +1,93 @@
+/// The compressions of whole bytes: PackBits (Section 9), LZW (Section 13), Deflate and Zstandard.
+/// They write at most `room` bytes and give what they could of damaged data.
+namespace tiff
+
+fn packbits(data: [u8], room: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(room, data.len * 4))
+    let i: u64 = 0
+    while i < data.len && out.len() < room {
+        let n = data[i].to_u64()
+        i += 1
+        if n < 128 {
+            let end = std.num.min(data.len, i + std.num.min(n + 1, room - out.len()))
+            out.push_bytes(data[i..end])
+            i += n + 1
+        } else if n > 128 && i < data.len {
+            for _ in 0..std.num.min(257 - n, room - out.len()) { out.push(data[i]) }
+            i += 1
+        }
+    }
+    out
+}
+
+const CLEAR: u64 = 256
+const END: u64 = 257
+const LZW_CODES: u64 = 4096
+
+/// The first writers put the bits of each code the other way round, and changed the width one code
+/// later. Their data starts with a `Clear` that looks different.
+fn lzw(data: [u8], room: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(room, data.len * 4))
+    let old = data.len > 1 && data[0] == 0 && (data[1] & 1) == 1
+    // Each code is the text of a shorter one and a byte: where that text was written, and its length.
+    let place: Vec<u64> = Vec.filled(LZW_CODES, 0u64)
+    let long: Vec<u64> = Vec.filled(LZW_CODES, 0u64)
+    let next = END + 1
+    let width: u64 = 9
+    let bits: u64 = 0
+    let held: u64 = 0
+    let i: u64 = 0
+    let before: Option<(u64, u64)> = .None
+    while out.len() < room {
+        while held < width && i < data.len {
+            if old { bits |= data[i].to_u64() << held } else { bits = (bits << 8 | data[i].to_u64()) & 0xffffffff }
+            held += 8
+            i += 1
+        }
+        if held < width { break }
+        let code: u64 = if old { bits & ((1 << width) - 1) } else { bits >> (held - width) & ((1 << width) - 1) }
+        if old { bits = bits >> width }
+        held -= width
+        if code == END { break }
+        if code == CLEAR {
+            next = END + 1
+            width = 9
+            before = .None
+            continue
+        }
+        let at = out.len()
+        if code < CLEAR { out.push(code.to_u8()) } else {
+            let .Some(last) = before else { break }
+            if code < next {
+                for k in place[code]..place[code] + long[code] { out.push(out[k]) }
+            } else if code == next {
+                // The one that is being made: the last text and its own first byte.
+                for k in last.0..last.0 + last.1 { out.push(out[k]) }
+                out.push(out[last.0])
+            } else { break }
+        }
+        if before is .Some(last) {
+            if next < LZW_CODES {
+                // The byte after the last text is the first one of this.
+                place[next] = last.0
+                long[next] = last.1 + 1
+                next += 1
+            }
+        }
+        before = .Some((at, out.len() - at))
+        // The writer is one code ahead, so the width changes before its last code is used.
+        let full = if old { next } else { next + 1 }
+        width = if full >= 2048 { 12 } else if full >= 1024 { 11 } else if full >= 512 { 10 } else { 9 }
+    }
+    if out.len() > room { out.truncate(room) }
+    out
+}
+
+/// With the two bytes of zlib first, as it has to be, or without them.
+fn deflate(data: [u8], room: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let zlib = data.len > 2 && (data[0] & 15) == 8 && (data[0].to_u64() * 256 + data[1].to_u64()) % 31 == 0
+    let scratch = std.compress.deflate.InflateScratch.new()
+    try { let _ = std.compress.deflate.inflate_prefix_with_scratch_into(if zlib { data[2..data.len] } else { data }, std.compress.deflate.Options { max_out: room }, std.compress.deflate.WINDOW, mut scratch, mut out)? } catch { _ => {} }
+    out
+}

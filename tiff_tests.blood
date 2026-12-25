@@ -1,0 +1,100 @@
+namespace tiff
+
+/// `fixtures/expected.txt` says what each picture has: `same NAME W H FNV` or `near NAME W H TOLERANCE`,
+/// with the points in `NAME.raw`. The files were written by libtiff, tifffile and by hand.
+fn sum(bytes: Vec<u8>) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for one in bytes { h = (h ^ one.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+fn read(name: str) -> Vec<u8> needs { std.sys.Fs } { try { std.sys.Fs.read("fixtures/$name")? } catch { _ => Vec.new() } }
+
+test "every picture has its points" {
+    provide { std.sys.Host } {
+        let list = read("expected.txt")
+        let text = std.text.from_utf8_lossy(list.view_of())
+        let bad: Vec<str> = []
+        let seen: u64 = 0
+        for line in text.lines() {
+            let part: Vec<str> = []
+            for one in line.split(" ") { part.push(one.clone()) }
+            if part.len() != 5 { continue }
+            seen += 1
+            let bytes = read("${part[1]}.tif")
+            let got: Result<Picture, Error> = try { .Ok(decode(bytes.view_of(), Options {})?) } catch { e => .Err(e) }
+            match got {
+                .Err(e) => bad.push("${part[1]}: $e")
+                .Ok(p) => {
+                    if "${p.w}" != part[2] || "${p.h}" != part[3] {
+                        bad.push("${part[1]}: ${p.w} x ${p.h}")
+                    } else if part[0] == "same" {
+                        if sum(p.pixels) != (std.num.parse_u64_radix(part[4], 16) catch { _ => 0 }) { bad.push("${part[1]}: other points") }
+                    } else {
+                        let want = read("${part[1]}.raw")
+                        let far: u64 = 0
+                        for i in 0..want.len() { far = std.num.max(far, if want[i] > p.pixels[i] { want[i] - p.pixels[i] } else { p.pixels[i] - want[i] }.to_u64()) }
+                        let most = std.num.parse_u64(part[4]) catch { _ => 0 }
+                        if far > most { bad.push("${part[1]}: $far away") }
+                    }
+                }
+            }
+        }
+        assert seen > 50
+        let told = ""
+        for one in bad { told.push("$one; ") }
+        assert told == ""
+    }
+}
+
+test "the pages of a file" {
+    provide { std.sys.Host } {
+        let all = read("pages.tif")
+        assert is_tiff(all.view_of()) && count(all.view_of())? == 3
+        assert size(all.view_of(), 1)? == (53, 37) && size(all.view_of(), 2)? == (53, 9)
+        let last = decode(all.view_of(), Options { page: 2 })?
+        assert last.h == 9 && last.pixels[4] == 3 && last.pixels[7] == 255
+        let none = try { let _ = size(all.view_of(), 3)?; false } catch { Error.Malformed => true, _ => false }
+        assert none
+    }
+}
+
+test "a turned picture says the size it will have" {
+    provide { std.sys.Host } {
+        let one = read("turn6.tif")
+        assert size(one.view_of(), 0)? == (53, 37)
+    }
+}
+
+test "what is too large or is not a TIFF" {
+    provide { std.sys.Host } {
+        let one = read("rgb_none.tif")
+        let large = try { let _ = decode(one.view_of(), Options { max_pixels: 1000 })?; false } catch { Error.TooLarge { w, h } => w == 53 && h == 37, _ => false }
+        assert large
+        let other = try { let _ = decode(b"\x89PNG\r\n\x1a\nmore", Options {})?; false } catch { Error.Malformed => true, _ => false }
+        assert other
+        assert !is_tiff(b"II*") && !is_tiff(b"")
+    }
+}
+
+test "damaged files never break it" {
+    provide { std.sys.Host } {
+        // Each of these is cut, and then has bytes changed all along it: any answer is good, a stop is not.
+        let seed: u64 = 99
+        for name in ["rgb_pred_lzw", "rgb_tiles", "fax_g3_2d", "fax_g4", "float32_le", "ycbcr22", "rgb_zstd", "rgb_packbits", "jpeg_rgb_tiles", "palette4", "rgb_bigtiff"] {
+            let good = read("$name.tif")
+            for turn in 0..150 {
+                let bytes = good.clone()
+                if turn < 30 { bytes.truncate(good.len() * turn / 30) } else {
+                    for _ in 0..3 {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                        // Half of them at the start, where the fields are.
+                        let i = (seed >> 33) % if turn % 2 == 0 { std.num.min(200, good.len()) } else { good.len() }
+                        bytes[i] = (seed >> 20 & 255).to_u8()
+                    }
+                }
+                let _ = try { decode(bytes.view_of(), Options { max_pixels: 100000 })?.w } catch { _ => 0 }
+            }
+        }
+    }
+}

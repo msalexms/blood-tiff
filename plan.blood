@@ -1,0 +1,123 @@
+/// What the fields of a picture say, checked before any of its points is read.
+namespace tiff
+
+/// More than this is not asked for a single strip or tile.
+const MAX_BLOCK: u64 = 1073741824
+
+@derive(Copy, Eq)
+enum Colors { WhiteIsZero, BlackIsZero, Rgb, Palette, Cmyk, YCbCr, Lab, IccLab }
+
+@derive(Copy, Eq)
+enum Numbers { Whole, Signed, Real }
+
+struct Plan {
+    w: u64
+    h: u64
+    colors: Colors
+    numbers: Numbers
+    compression: u64
+    /// The bits of each sample.
+    bits: u64
+    /// The samples of each point in the file, those that make its colour, and which one is the alpha.
+    samples: u64
+    inks: u64
+    alpha: Option<u64>
+    /// The colours were multiplied by the alpha.
+    multiplied: bool
+    /// Each sample has its own strips or tiles.
+    apart: bool
+    tiled: bool
+    block_w: u64
+    block_h: u64
+    offsets: Vec<u64>
+    counts: Vec<u64>
+    predictor: u64
+    /// The bits of each byte are the other way round.
+    reversed: bool
+    /// How many points across and down share their colour, in YCbCr.
+    across: u64
+    down: u64
+}
+
+fn Plan.blocks_across(p: Plan) -> u64 { (p.w + p.block_w - 1) / p.block_w }
+
+fn Plan.blocks_down(p: Plan) -> u64 { (p.h + p.block_h - 1) / p.block_h }
+
+/// Some points share their colour, and the samples come in groups.
+fn Plan.grouped(p: Plan) -> bool { p.colors == .YCbCr && !p.apart && p.across * p.down > 1 }
+
+/// The bytes of a line of a strip or tile, once decompressed; of a line of groups when `grouped`.
+fn Plan.line_len(p: Plan) -> u64 {
+    if p.grouped() { return (p.block_w + p.across - 1) / p.across * (p.across * p.down + 2) }
+    (p.block_w * (if p.apart { 1 } else { p.samples }) * p.bits + 7) / 8
+}
+
+fn plan(f: File, d: Dir) -> Plan fails { Error } {
+    let w = d.one(f, WIDTH, 0)
+    let h = d.one(f, LENGTH, 0)
+    if w == 0 || h == 0 || w > 0xffffffff || h > 0xffffffff { fail .Malformed }
+    let compression = d.one(f, COMPRESSION, 1)
+    match compression {
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 32773 | 32946 | 50000 => {}
+        _ => fail .Unsupported { what: "compression $compression" }
+    }
+    let samples = d.one(f, SAMPLES, 1)
+    if samples == 0 || samples > 256 { fail .Malformed }
+    let bits = d.one(f, BITS, 1)
+    for one in d.all(f, BITS) { if one != bits { fail .Unsupported { what: "samples of different sizes" } } }
+    let numbers = match d.one(f, SAMPLE_FORMAT, 1) {
+        1 | 4 => Numbers.Whole
+        2 => Numbers.Signed
+        3 => Numbers.Real
+        _ => fail .Unsupported { what: "complex numbers" }
+    }
+    let known = if numbers == .Real { bits == 16 || bits == 32 || bits == 64 } else { bits >= 1 && bits <= 16 || bits == 24 || bits == 32 }
+    if !known { fail .Unsupported { what: "samples of $bits bits" } }
+    let is_fax = compression >= 2 && compression <= 4
+    if is_fax && (bits != 1 || samples != 1) { fail .Malformed }
+    let kind = d.one(f, PHOTOMETRIC, if is_fax { 0 } else if samples >= 3 { 2 } else { 1 })
+    let (colors, inks): (Colors, u64) = match kind {
+        0 => (Colors.WhiteIsZero, 1)
+        // A mask is a picture of what is seen of another one.
+        1 | 4 => (Colors.BlackIsZero, 1)
+        2 => (Colors.Rgb, 3)
+        3 => (Colors.Palette, 1)
+        5 => (Colors.Cmyk, 4)
+        6 => (Colors.YCbCr, 3)
+        // Only the lightness.
+        8 | 9 => if samples < 3 { (Colors.BlackIsZero, 1) } else if kind == 8 { (Colors.Lab, 3) } else { (Colors.IccLab, 3) }
+        _ => fail .Unsupported { what: "colours of kind $kind" }
+    }
+    if samples < inks { fail .Malformed }
+    if colors == .Palette && (bits > 8 || numbers != .Whole) { fail .Unsupported { what: "a palette of $bits bits" } }
+    let alpha: Option<u64> = .None
+    let multiplied = false
+    let extra = d.all(f, EXTRA_SAMPLES)
+    for i in 0..extra.len() {
+        if alpha.is_none() && (extra[i] == 1 || extra[i] == 2) && inks + i < samples {
+            alpha = .Some(inks + i)
+            multiplied = extra[i] == 1
+        }
+    }
+    let tiled = d.find(TILE_WIDTH) is .Some(_)
+    let block_w = if tiled { d.one(f, TILE_WIDTH, 0) } else { w }
+    let block_h = if tiled { d.one(f, TILE_LENGTH, 0) } else { std.num.min(h, d.one(f, ROWS_PER_STRIP, h)) }
+    if block_w == 0 || block_h == 0 || block_w > 0xffffffff || block_h > 0xffffffff { fail .Malformed }
+    let offsets = d.all(f, if tiled && d.find(TILE_OFFSETS) is .Some(_) { TILE_OFFSETS } else { STRIP_OFFSETS })
+    let counts = d.all(f, if tiled && d.find(TILE_COUNTS) is .Some(_) { TILE_COUNTS } else { STRIP_COUNTS })
+    let share = d.all(f, SUBSAMPLING)
+    let across = if colors != .YCbCr { 1 } else if share.len() == 2 { share[0] } else { 2 }
+    let down = if colors != .YCbCr { 1 } else if share.len() == 2 { share[1] } else { 2 }
+    if (across != 1 && across != 2 && across != 4) || (down != 1 && down != 2 && down != 4) { fail .Malformed }
+    let p = Plan {
+        w, h, colors, numbers, compression, bits, samples, inks, alpha, multiplied,
+        apart: d.one(f, PLANAR, 1) == 2 && samples > 1, tiled, block_w, block_h, offsets: move offsets, counts: move counts,
+        predictor: d.one(f, PREDICTOR, 1), reversed: d.one(f, FILL_ORDER, 1) == 2, across, down,
+    }
+    if compression != 6 && compression != 7 {
+        if p.grouped() && (bits != 8 || samples != 3) { fail .Unsupported { what: "YCbCr of $bits bits" } }
+        if p.apart && across * down > 1 { fail .Unsupported { what: "YCbCr in separate planes" } }
+        if p.line_len() > MAX_BLOCK / p.block_h { fail .Malformed }
+    }
+    p
+}
