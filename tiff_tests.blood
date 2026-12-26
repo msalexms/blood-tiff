@@ -98,3 +98,21 @@ test "damaged files never break it" {
         }
     }
 }
+
+priv fn entry(mut b: std.bytes.Bytes, tag: u64, kind: u64, v: u64) {
+    b.push_u16_le(tag.to_u16())
+    b.push_u16_le(kind.to_u16())
+    b.push_u32_le(1)
+    b.push_u32_le(v.to_u32())
+}
+
+test "a small file can't ask for a huge tile" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("II")
+    b.push_u16_le(42)
+    b.push_u32_le(8)
+    b.push_u16_le(9)
+    for (tag, kind, v) in [(256u64, 4u64, 1u64), (257, 4, 1), (258, 3, 1), (259, 3, 4), (262, 3, 0), (322, 4, 60000), (323, 4, 60000), (324, 4, 8), (325, 4, 2)] { entry(mut b, tag, kind, v) }
+    b.push_u32_le(0)
+    assert try { let _ = decode(b.view_of(), Options { max_pixels: 100 })?; false } catch { Error.TooLarge { w, .. } => w == 60000, _ => false }
+}
