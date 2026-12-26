@@ -7,7 +7,7 @@ pub enum Error {
     Malformed
     /// It is a TIFF of a kind that is not read here; `what` says which.
     Unsupported { what: str }
-    /// It has more pixels than `Options.max_pixels`.
+    /// It, or one of its tiles, has more pixels than `Options.max_pixels`.
     TooLarge { w: u64, h: u64 }
 }
 
@@ -46,11 +46,16 @@ pub fn size(bytes: [u8], page: u64) -> (u64, u64) fails { Error } {
     if d.one(f, ORIENTATION, 1) >= 5 { (h, w) } else { (w, h) }
 }
 
+/// The pixels a tile can always have, however small the pictures that are wanted.
+const LEAST_TILE: u64 = 4194304
+
 pub fn decode(bytes: [u8], options: Options) -> Picture fails { Error } {
     let f = open(bytes)?
     let d = page_of(f, options.page)?
     let p = plan(f, d)?
     if p.w > options.max_pixels / p.h { fail .TooLarge { w: p.w, h: p.h } }
+    // A tile is whole also when the picture is only a corner of it.
+    if p.tiled && p.block_w > std.num.max(options.max_pixels, LEAST_TILE) / p.block_h { fail .TooLarge { w: p.block_w, h: p.block_h } }
     turn(paint(f, d, p)?, d.one(f, ORIENTATION, 1))
 }
 

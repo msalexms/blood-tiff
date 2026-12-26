@@ -1,7 +1,7 @@
 /// TIFF pictures to RGBA, in Blood: every compression in common use, any depth, strips and tiles.
 Package {
     name: "tiff"
-    version: "0.1.1"
+    version: "0.1.3"
     src: "."
     deps: [Dep { name: "image", source: .Blood }]
 }
