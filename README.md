@@ -8,6 +8,8 @@
 
 Scanners, cameras, fax servers and scientific programs write very different files with the same `.tif` ending. This library reads the ones in common use and always gives the same thing: 8-bit RGBA, by rows, already turned the way it has to be seen. It follows the TIFF 6.0 specification and its supplements, and does no I/O: it takes bytes.
 
+Since 0.0.26, Blood's own `image` package reads the simplest ones: the first page, in strips, of 8 or 16 bits, in grey, RGB or a palette, without compression or with PackBits, LZW or Deflate. This library is for the rest, below.
+
 ## Features
 
 - **Compressions:** none, PackBits, LZW, Deflate, Zstandard, JPEG, and the fax ones: Modified Huffman, Group 3 (1D and 2D) and Group 4.
